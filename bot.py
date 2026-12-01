@@ -3,12 +3,30 @@ from openai import OpenAI
 import textwrap
 import time
 import os
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 
-# --- ТОКЕНЫ БЕРУТСЯ ИЗ НАСТРОЕК СЕРВЕРА (Environment Variables) ---
+# --- ЗАГЛУШКА ДЛЯ RENDER (чтобы не было ошибки с портом) ---
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-type', 'text/plain')
+        self.end_headers()
+        self.wfile.write(b'Bot is running')
+
+def run_health_server():
+    port = int(os.environ.get('PORT', 10000))
+    server = HTTPServer(('0.0.0.0', port), HealthCheckHandler)
+    server.serve_forever()
+
+# Запускаем заглушку в отдельном потоке, чтобы она не мешала боту
+threading.Thread(target=run_health_server, daemon=True).start()
+# ---------------------------------------------------------
+
+# --- ТОКЕНЫ БЕРУТСЯ ИЗ НАСТРОЕК СЕРВЕРА ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 DEEPSEEK_KEY = os.getenv("DEEPSEEK_KEY")
 
-# Проверка, что токены вообще есть (чтобы бот не упал молча)
 if not BOT_TOKEN or not DEEPSEEK_KEY:
     print("ОШИБКА: Не заданы переменные окружения BOT_TOKEN или DEEPSEEK_KEY!")
     exit(1)
@@ -16,7 +34,6 @@ if not BOT_TOKEN or not DEEPSEEK_KEY:
 bot = telebot.TeleBot(BOT_TOKEN)
 client = OpenAI(base_url="https://api.deepseek.com", api_key=DEEPSEEK_KEY)
 
-# Память для диалога
 user_memory = {}
 
 # --- ФУНКЦИЯ ДЛЯ ОТПРАВКИ ДЛИННЫХ СООБЩЕНИЙ ---
