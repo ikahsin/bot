@@ -27,6 +27,8 @@ client = OpenAI(base_url="https://api.deepseek.com", api_key=DEEPSEEK_KEY)
 
 # Память для всех команд
 user_memory = {}
+# Состояние ожидания темы: {chat_id: "reels"} (ждем тему для рилса)
+waiting_for_topic = {}
 
 # Хранилище последнего обработанного update_id для защиты от дублей
 last_update_id = 0
@@ -42,26 +44,20 @@ def index():
 def webhook():
     global last_update_id
     
-    # 1. ПРОВЕРКА СЕКРЕТНОГО ТОКЕНА
     secret_header = request.headers.get('X-Telegram-Bot-Api-Secret-Token')
     if secret_header != WEBHOOK_SECRET:
-        print("Отклонен запрос с неверным секретным токеном")
         abort(403)
 
-    # 2. ПОЛУЧАЕМ ДАННЫЕ
     json_data = request.get_json()
     if not json_data:
         return "OK", 200
 
-    # 3. ЗАЩИТА ОТ ДУБЛЕЙ
     update_id = json_data.get('update_id')
     if update_id is not None:
         if update_id <= last_update_id:
-            print(f"Пропущен дубликат или старое сообщение. ID: {update_id}")
             return "OK", 200
         last_update_id = update_id
 
-    # 4. ПЕРЕДАЕМ СООБЩЕНИЕ В БОТА
     try:
         update = telebot.types.Update.de_json(json_data)
         bot.process_new_updates([update])
@@ -97,10 +93,10 @@ def send_long_message(chat_id, text):
 @bot.message_handler(commands=['balance'])
 def balance_message(message):
     if message.from_user.id != ADMIN_ID:
-        bot.reply_to(message, "⛔ У вас нет прав для просмотра баланса.")
+        bot.reply_to(message, "⛔ У вас нет прав.")
         return
 
-    bot.reply_to(message, "💰 Запрашиваю баланс DeepSeek...")
+    bot.reply_to(message, "💰 Запрашиваю баланс...")
     try:
         headers = {"Authorization": f"Bearer {DEEPSEEK_KEY}", "Accept": "application/json"}
         response = requests.get("https://api.deepseek.com/user/balance", headers=headers, timeout=10)
@@ -113,19 +109,19 @@ def balance_message(message):
                 info = balance_info[0]
                 currency = "₽" if info.get("currency") == "CNY" else "$"
                 text = (f"📊 **Баланс DeepSeek:**\n\n"
-                        f"💵 Всего доступно: {info.get('total_balance', '0.00')} {currency}\n"
-                        f"🎁 Бонусный баланс: {info.get('granted_balance', '0.00')} {currency}\n"
-                        f"💳 Пополненный баланс: {info.get('topped_up_balance', '0.00')} {currency}")
+                        f"💵 Всего: {info.get('total_balance', '0.00')} {currency}\n"
+                        f"🎁 Бонусный: {info.get('granted_balance', '0.00')} {currency}\n"
+                        f"💳 Пополненный: {info.get('topped_up_balance', '0.00')} {currency}")
                 bot.reply_to(message, text, parse_mode="Markdown")
         else:
-            bot.reply_to(message, "⚠️ Баланс закончился. Пополните счет.")
+            bot.reply_to(message, "⚠️ Баланс закончился.")
     except Exception as e:
-        bot.reply_to(message, f"Ошибка при запросе баланса: {e}")
+        bot.reply_to(message, f"Ошибка: {e}")
 
 # --- КОМАНДА /start ---
 @bot.message_handler(commands=['start'])
 def start_message(message):
-    bot.reply_to(message, "Привет! Я твой AI-контент ассистент.\n\nКоманды:\n/post <тема>\n/plan <ниша>\n/search <запрос>\n/reels <тема>\n\nПосле любой команды ты можешь просто писать мне сообщения, и я буду продолжать мысль!")
+    bot.reply_to(message, "Привет! Я твой AI-контент ассистент.\n\nКоманды:\n/post <тема>\n/plan <ниша>\n/search <запрос>\n/reels <тема>\n\nПросто напиши команду, а если не знаешь тему — пиши `/reels` и следом пиши тему обычным текстом.")
 
 # --- КОМАНДА /post ---
 @bot.message_handler(commands=['post'])
@@ -133,14 +129,16 @@ def post_message(message):
     topic = message.text.replace('/post', '').strip()
     if not topic:
         bot.reply_to(message, "Пожалуйста, укажи тему. Например: /post лайфхаки")
+        waiting_for_topic[message.chat.id] = "post" # Запоминаем, что ждем тему
         return
 
+    waiting_for_topic.pop(message.chat.id, None) # Сбрасываем ожидание
     bot.reply_to(message, "⏳ Генерирую пост...")
     chat_id = message.chat.id
     user_memory[chat_id] = {
         "mode": "post",
         "history": [
-            {"role": "system", "content": "Ты опытный SMM-специалист. Пиши цепляющие посты. Структура: Хук, Тело, CTA. Используй эмодзи. Если пользователь просит что-то поменять, перепиши текст с учетом его пожеланий."},
+            {"role": "system", "content": "Ты опытный SMM-специалист. Пиши цепляющие посты. Структура: Хук, Тело, CTA."},
             {"role": "user", "content": f"Напиши пост на тему: {topic}"}
         ]
     }
@@ -158,14 +156,16 @@ def plan_message(message):
     niche = message.text.replace('/plan', '').strip()
     if not niche:
         bot.reply_to(message, "Пожалуйста, укажи нишу. Например: /plan онлайн-школа")
+        waiting_for_topic[message.chat.id] = "plan"
         return
 
+    waiting_for_topic.pop(message.chat.id, None)
     bot.reply_to(message, "⏳ Составляю план...")
     chat_id = message.chat.id
     user_memory[chat_id] = {
         "mode": "plan",
         "history": [
-            {"role": "system", "content": "Ты SMM-стратег. Составь контент-план на 7 дней (Рубрика, Формат, Хук, Суть). Используй эмодзи. Если пользователь просит что-то поменять, перепиши план с учетом пожеланий."},
+            {"role": "system", "content": "Ты SMM-стратег. Составь контент-план на 7 дней."},
             {"role": "user", "content": f"Контент-план для: {niche}"}
         ]
     }
@@ -182,16 +182,18 @@ def plan_message(message):
 def search_message(message):
     query = message.text.replace('/search', '').strip()
     if not query:
-        bot.reply_to(message, "Пожалуйста, напиши, что искать. Например: /search тренды SMM")
+        bot.reply_to(message, "Пожалуйста, напиши, что искать. Например: /search тренды")
+        waiting_for_topic[message.chat.id] = "search"
         return
 
+    waiting_for_topic.pop(message.chat.id, None)
     bot.reply_to(message, "🔎 Ищу...")
     chat_id = message.chat.id
     user_memory[chat_id] = {
         "mode": "search",
         "history": [
-            {"role": "system", "content": "Ты профессиональный исследователь и аналитик. Дай исчерпывающий, структурированный ответ. Если пользователь задает уточняющие вопросы, продолжай диалог."},
-            {"role": "user", "content": f"Найди информацию: {query}"}
+            {"role": "system", "content": "Ты исследователь. Дай структурированный ответ."},
+            {"role": "user", "content": f"Найди: {query}"}
         ]
     }
     try:
@@ -208,15 +210,17 @@ def reels_message(message):
     topic = message.text.replace('/reels', '').strip()
     if not topic:
         bot.reply_to(message, "Пожалуйста, укажи тему. Например: /reels 3 лайфхака")
+        waiting_for_topic[message.chat.id] = "reels" # ЗАПОМИНАЕМ, ЧТО ЖДЕМ ТЕМУ
         return
 
-    bot.reply_to(message, "🎬 Придумываю сценарий Reels...")
+    waiting_for_topic.pop(message.chat.id, None)
+    bot.reply_to(message, "🎬 Придумываю сценарий...")
     chat_id = message.chat.id
     user_memory[chat_id] = {
         "mode": "reels",
         "history": [
-            {"role": "system", "content": "Ты профессиональный сценарист Reels (no-face видео). Разбей сценарий на 3-5 сцен. Для каждой: 1. Визуал 2. Текст озвучки 3. Субтитры. Добавь хук и CTA. Если пользователь просит что-то поменять, перепиши сценарий с учетом пожеланий."},
-            {"role": "user", "content": f"Напиши сценарий Reels на тему: {topic}"}
+            {"role": "system", "content": "Ты сценарист Reels. Разбей на 3-5 сцен."},
+            {"role": "user", "content": f"Сценарий Reels на тему: {topic}"}
         ]
     }
     try:
@@ -231,6 +235,29 @@ def reels_message(message):
 @bot.message_handler(func=lambda message: True)
 def continue_dialog(message):
     chat_id = message.chat.id
+    
+    # 1. Проверяем, ждем ли мы тему для какой-то команды
+    if chat_id in waiting_for_topic:
+        mode = waiting_for_topic.pop(chat_id) # Забираем режим из ожидания
+        bot.reply_to(message, f"⏳ Принял тему для {mode}. Генерирую...")
+        
+        user_memory[chat_id] = {
+            "mode": mode,
+            "history": [
+                {"role": "system", "content": f"Ты профессиональный ассистент по {mode}."},
+                {"role": "user", "content": f"Сделай {mode} на тему: {message.text}"}
+            ]
+        }
+        try:
+            response = client.chat.completions.create(model="deepseek-chat", messages=user_memory[chat_id]["history"])
+            answer = response.choices[0].message.content
+            send_long_message(chat_id, answer)
+            user_memory[chat_id]["history"].append({"role": "assistant", "content": answer})
+        except Exception as e:
+            bot.reply_to(message, f"Ошибка: {e}")
+        return
+
+    # 2. Если мы не ждем тему, проверяем, есть ли память от прошлых команд
     if chat_id in user_memory and user_memory[chat_id]["history"]:
         mode = user_memory[chat_id]["mode"]
         bot.reply_to(message, f"✍️ Дорабатываю {mode}...")
@@ -243,7 +270,7 @@ def continue_dialog(message):
         except Exception as e:
             bot.reply_to(message, f"Ошибка: {e}")
     else:
-        bot.reply_to(message, "Я не понял команду. Используй /start. Или сначала вызови /reels, /post, /plan или /search с темой.")
+        bot.reply_to(message, "Я не понял. Используй /start или сначала вызови команду.")
 
 # --- ЗАПУСК ---
 if __name__ == '__main__':
