@@ -4,35 +4,22 @@ from openai import OpenAI
 import textwrap
 import time
 import os
-import threading
 import requests
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from flask import Flask, request, abort
 
-# --- ЗАГЛУШКА ДЛЯ RENDER (чтобы не было ошибки с портом) ---
-class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header('Content-type', 'text/plain')
-        self.end_headers()
-        self.wfile.write(b'Bot is running')
-
-def run_health_server():
-    port = int(os.environ.get('PORT', 10000))
-    server = HTTPServer(('0.0.0.0', port), HealthCheckHandler)
-    server.serve_forever()
-
-threading.Thread(target=run_health_server, daemon=True).start()
-# ---------------------------------------------------------
-
-# --- ТОКЕНЫ БЕРУТСЯ ИЗ НАСТРОЕК СЕРВЕРА ---
+# --- НАСТРОЙКИ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 DEEPSEEK_KEY = os.getenv("DEEPSEEK_KEY")
-
-# --- ВАШ TELEGRAM ID ---
 ADMIN_ID = 947626147
 
+# !!! ВАЖНО: Замените на ваш реальный URL из Render (без слэша в конце) !!!
+WEBHOOK_URL = "https://bot-o2vp.onrender.com" 
+
+# Секретный токен для защиты от подделки запросов
+WEBHOOK_SECRET = "MySuperSecretTokenForRenderBot12345"
+
 if not BOT_TOKEN or not DEEPSEEK_KEY:
-    print("ОШИБКА: Не заданы переменные окружения BOT_TOKEN или DEEPSEEK_KEY!")
+    print("ОШИБКА: Не заданы переменные окружения!")
     exit(1)
 
 bot = telebot.TeleBot(BOT_TOKEN)
@@ -41,21 +28,62 @@ client = OpenAI(base_url="https://api.deepseek.com", api_key=DEEPSEEK_KEY)
 # Память для всех команд
 user_memory = {}
 
+# Хранилище последнего обработанного update_id для защиты от дублей
+last_update_id = 0
+
+# --- ВЕБ-СЕРВЕР ДЛЯ WEBHOOK ---
+app = Flask(__name__)
+
+@app.route('/', methods=['GET'])
+def index():
+    return "Bot is running", 200
+
+@app.route('/webhook', methods=['POST'])
+def webhook():
+    global last_update_id
+    
+    # 1. ПРОВЕРКА СЕКРЕТНОГО ТОКЕНА
+    secret_header = request.headers.get('X-Telegram-Bot-Api-Secret-Token')
+    if secret_header != WEBHOOK_SECRET:
+        print("Отклонен запрос с неверным секретным токеном")
+        abort(403)
+
+    # 2. ПОЛУЧАЕМ ДАННЫЕ
+    json_data = request.get_json()
+    if not json_data:
+        return "OK", 200
+
+    # 3. ЗАЩИТА ОТ ДУБЛЕЙ
+    update_id = json_data.get('update_id')
+    if update_id is not None:
+        if update_id <= last_update_id:
+            print(f"Пропущен дубликат или старое сообщение. ID: {update_id}")
+            return "OK", 200
+        last_update_id = update_id
+
+    # 4. ПЕРЕДАЕМ СООБЩЕНИЕ В БОТА
+    try:
+        update = telebot.types.Update.de_json(json_data)
+        bot.process_new_updates([update])
+    except Exception as e:
+        print(f"Ошибка при обработке сообщения: {e}")
+    
+    return "OK", 200
+
 # --- УСТАНОВКА МЕНЮ КОМАНД ---
 def set_bot_commands():
     commands = [
-        BotCommand('start', 'Запустить бота и показать меню'),
-        BotCommand('post', 'Написать пост для соцсетей'),
-        BotCommand('plan', 'Составить контент-план на неделю'),
-        BotCommand('search', 'Найти информацию по запросу'),
-        BotCommand('reels', 'Придумать сценарий для Reels'),
-        BotCommand('balance', 'Проверить баланс DeepSeek (только для админа)')
+        BotCommand('start', 'Запустить бота'),
+        BotCommand('post', 'Написать пост'),
+        BotCommand('plan', 'Контент-план'),
+        BotCommand('search', 'Найти информацию'),
+        BotCommand('reels', 'Сценарий Reels'),
+        BotCommand('balance', 'Проверить баланс (админ)')
     ]
     bot.set_my_commands(commands)
 
 set_bot_commands()
 
-# --- ФУНКЦИЯ ДЛЯ ОТПРАВКИ ДЛИННЫХ СООБЩЕНИЙ ---
 def send_long_message(chat_id, text):
     max_length = 4000
     if len(text) <= max_length:
@@ -65,7 +93,7 @@ def send_long_message(chat_id, text):
         for chunk in chunks:
             bot.send_message(chat_id, chunk)
 
-# --- КОМАНДА /balance (ТОЛЬКО ДЛЯ АДМИНА) ---
+# --- КОМАНДА /balance ---
 @bot.message_handler(commands=['balance'])
 def balance_message(message):
     if message.from_user.id != ADMIN_ID:
@@ -73,12 +101,8 @@ def balance_message(message):
         return
 
     bot.reply_to(message, "💰 Запрашиваю баланс DeepSeek...")
-    
     try:
-        headers = {
-            "Authorization": f"Bearer {DEEPSEEK_KEY}",
-            "Accept": "application/json"
-        }
+        headers = {"Authorization": f"Bearer {DEEPSEEK_KEY}", "Accept": "application/json"}
         response = requests.get("https://api.deepseek.com/user/balance", headers=headers, timeout=10)
         response.raise_for_status()
         data = response.json()
@@ -88,27 +112,20 @@ def balance_message(message):
             if balance_info:
                 info = balance_info[0]
                 currency = "₽" if info.get("currency") == "CNY" else "$"
-                total = info.get("total_balance", "0.00")
-                granted = info.get("granted_balance", "0.00")
-                topped_up = info.get("topped_up_balance", "0.00")
-                
                 text = (f"📊 **Баланс DeepSeek:**\n\n"
-                        f"💵 Всего доступно: {total} {currency}\n"
-                        f"🎁 Бонусный баланс: {granted} {currency}\n"
-                        f"💳 Пополненный баланс: {topped_up} {currency}")
+                        f"💵 Всего доступно: {info.get('total_balance', '0.00')} {currency}\n"
+                        f"🎁 Бонусный баланс: {info.get('granted_balance', '0.00')} {currency}\n"
+                        f"💳 Пополненный баланс: {info.get('topped_up_balance', '0.00')} {currency}")
                 bot.reply_to(message, text, parse_mode="Markdown")
-            else:
-                bot.reply_to(message, "Баланс пуст или данные недоступны.")
         else:
             bot.reply_to(message, "⚠️ Баланс закончился. Пополните счет.")
-            
     except Exception as e:
         bot.reply_to(message, f"Ошибка при запросе баланса: {e}")
 
 # --- КОМАНДА /start ---
 @bot.message_handler(commands=['start'])
 def start_message(message):
-    bot.reply_to(message, "Привет! Я твой AI-контент ассистент.\n\nКоманды:\n/post <тема>\n/plan <ниша>\n/search <запрос>\n/reels <тема>\n\nПосле любой команды ты можешь просто писать мне сообщения (например: 'добавь больше динамики'), и я буду продолжать мысль!")
+    bot.reply_to(message, "Привет! Я твой AI-контент ассистент.\n\nКоманды:\n/post <тема>\n/plan <ниша>\n/search <запрос>\n/reels <тема>\n\nПосле любой команды ты можешь просто писать мне сообщения, и я буду продолжать мысль!")
 
 # --- КОМАНДА /post ---
 @bot.message_handler(commands=['post'])
@@ -210,7 +227,7 @@ def reels_message(message):
     except Exception as e:
         bot.reply_to(message, f"Ошибка: {e}")
 
-# --- ОБРАБОТЧИК ОБЫЧНЫХ СООБЩЕНИЙ (ДЛЯ ПРОДОЛЖЕНИЯ ДИАЛОГА) ---
+# --- ОБРАБОТЧИК ОБЫЧНЫХ СООБЩЕНИЙ ---
 @bot.message_handler(func=lambda message: True)
 def continue_dialog(message):
     chat_id = message.chat.id
@@ -226,13 +243,16 @@ def continue_dialog(message):
         except Exception as e:
             bot.reply_to(message, f"Ошибка: {e}")
     else:
-        bot.reply_to(message, "Я не понял команду. Используй /start, чтобы увидеть доступные команды. Или сначала вызови /reels, /post, /plan или /search с темой, чтобы мы начали диалог.")
+        bot.reply_to(message, "Я не понял команду. Используй /start. Или сначала вызови /reels, /post, /plan или /search с темой.")
 
-# --- ЗАЩИТА ОТ ПАДЕНИЙ ---
-print("Бот запущен и слушает сообщения...")
-while True:
-    try:
-        bot.polling(none_stop=True, timeout=60)
-    except Exception as e:
-        print(f"Ошибка сети: {e}. Перезапуск через 5 секунд...")
-        time.sleep(5)
+# --- ЗАПУСК ---
+if __name__ == '__main__':
+    print("Устанавливаю Webhook...")
+    bot.remove_webhook()
+    time.sleep(1)
+    bot.set_webhook(url=f"{WEBHOOK_URL}/webhook", secret_token=WEBHOOK_SECRET)
+    print(f"Webhook установлен на {WEBHOOK_URL}/webhook")
+    
+    port = int(os.environ.get('PORT', 10000))
+    print(f"Запускаю веб-сервер на порту {port}...")
+    app.run(host='0.0.0.0', port=port)
